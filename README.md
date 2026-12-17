@@ -28,7 +28,7 @@ Papers not obtained are listed at the end of the run and in `DIR/nao_encontrados
 
 Based on [PyPaperBot](https://github.com/ferru97/PyPaperBot) by ferru97: the idea of fetching papers by identifier or search and writing BibTeX and a CSV report comes from it. The code here is separate and does not need PyPaperBot installed.
 
-Also based on [fulltext-article-downloader](../fulltext-article-downloader/README.md) (`fulltext_article_downloader`), Copyright 2025 Anubhav Jain, BSD 3-Clause ([licence](../fulltext-article-downloader/LICENSE)). Adapted from it: the PDF check (title and supplement tests), the version ranking of open copies, following a landing page's `citation_pdf_url`, the arXiv copy listed by Semantic Scholar, and bot-protection detection. The code here is separate and does not need that package installed.
+Also based on [fulltext-article-downloader](https://github.com/computron/fulltext-article-downloader) (`fulltext_article_downloader`), Copyright 2025 Anubhav Jain, BSD 3-Clause ([licence](LICENSE-fulltext-article-downloader)). Adapted from it: the PDF check (title and supplement tests), the version ranking of open copies, following a landing page's `citation_pdf_url`, the arXiv copy listed by Semantic Scholar, and bot-protection detection. The code here is separate and does not need that package installed.
 
 ## Limits
 

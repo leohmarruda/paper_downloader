@@ -166,7 +166,7 @@ def filename(paper, ident):
 
 # The checks below (title_matches, check_pdf, bot_wall) are adapted from
 # fulltext-article-downloader, Copyright 2025 Anubhav Jain, BSD 3-Clause.
-# Licence text: ../fulltext-article-downloader/LICENSE
+# Licence text: LICENSE-fulltext-article-downloader (next to this file)
 MARKUP = re.compile(r"<[^>]+>|&[a-z]+;|&#\d+;")
 SUPPLEMENT = re.compile(r"supporting information|supplementary (?:information|materials?|data|text|note)|"
                         r"electronic supplementary|reporting summary", re.I)
