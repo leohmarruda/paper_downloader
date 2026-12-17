@@ -12,8 +12,9 @@ import re
 import sys
 import time
 import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import quote, quote_plus
+from urllib.parse import quote, quote_plus, urljoin
 
 import requests
 
@@ -53,18 +54,37 @@ def parse_id(text):
     raise ValueError("not a DOI or arXiv id")
 
 
-# Each source yields PDF addresses that the repository itself marks as open.
+# Each source yields (url, version) for copies the repository itself marks as open.
+# version: "published", "accepted", "submitted" (preprint) or "" when the source does not say.
+# A url may be a repository landing page; see citation_pdf_url.
+VERSION_RANK = {"published": 0, "accepted": 1, "": 2, "submitted": 3}
+
+
+def version_of(location):
+    return (location.get("version") or "").removesuffix("Version")
+
+
+def by_version(found):
+    return sorted(found, key=lambda c: VERSION_RANK.get(c[1], 2))
+
+
 def arxiv(kind, ident):
     if kind == "arxiv":
-        yield f"https://arxiv.org/pdf/{ident}"
+        yield f"https://arxiv.org/pdf/{ident}", "submitted"
 
 
 def openalex(kind, ident):
     if kind == "doi":
         work = get(f"https://api.openalex.org/works/doi:{quote(ident)}").json()
+        found = []
         for loc in [work.get("best_oa_location")] + (work.get("locations") or []):
-            if loc and loc.get("is_oa") and loc.get("pdf_url"):
-                yield loc["pdf_url"]
+            if not (loc and loc.get("is_oa")):
+                continue
+            if loc.get("pdf_url"):
+                found.append((loc["pdf_url"], version_of(loc)))
+            if (loc.get("source") or {}).get("type") == "repository" and loc.get("landing_page_url"):
+                found.append((loc["landing_page_url"], version_of(loc)))
+        yield from by_version(found)
 
 
 def europepmc(kind, ident):
@@ -74,24 +94,31 @@ def europepmc(kind, ident):
         for hit in data["resultList"]["result"]:
             for url in (hit.get("fullTextUrlList") or {}).get("fullTextUrl", []):
                 if url.get("documentStyle") == "pdf" and url.get("availabilityCode") in ("OA", "F"):
-                    yield url["url"]
+                    yield url["url"], ""
 
 
 def semanticscholar(kind, ident):
     key = f"DOI:{ident}" if kind == "doi" else f"ARXIV:{ident}"
     data = get(f"https://api.semanticscholar.org/graph/v1/paper/{quote(key, safe=':/')}",
-               params={"fields": "openAccessPdf"}, headers={"x-api-key": S2_KEY} if S2_KEY else {}).json()
+               params={"fields": "openAccessPdf,externalIds"}, headers={"x-api-key": S2_KEY} if S2_KEY else {}).json()
     url = (data.get("openAccessPdf") or {}).get("url")
     if url:
-        yield url
+        yield url, ""
+    preprint = (data.get("externalIds") or {}).get("ArXiv")
+    if kind == "doi" and preprint:
+        yield f"https://arxiv.org/pdf/{preprint}", "submitted"
 
 
 def unpaywall(kind, ident):
     if kind == "doi" and EMAIL:
         data = get(f"https://api.unpaywall.org/v2/{quote(ident)}", params={"email": EMAIL}).json()
+        found = []
         for loc in data.get("oa_locations") or []:
             if loc.get("url_for_pdf"):
-                yield loc["url_for_pdf"]
+                found.append((loc["url_for_pdf"], version_of(loc)))
+            if loc.get("host_type") == "repository" and loc.get("url"):
+                found.append((loc["url"], version_of(loc)))
+        yield from by_version(found)
 
 
 def core(kind, ident):
@@ -100,7 +127,7 @@ def core(kind, ident):
                    headers={"Authorization": f"Bearer {CORE_KEY}"}).json()
         for hit in data.get("results", []):
             if hit.get("downloadUrl"):
-                yield hit["downloadUrl"]
+                yield hit["downloadUrl"], ""
 
 
 SOURCES = [arxiv, openalex, europepmc, unpaywall, semanticscholar, core]
@@ -137,31 +164,138 @@ def filename(paper, ident):
     return f"{stem[:80].strip(' .')}__{tag}.pdf"
 
 
-def save_pdf(url, target):
-    """Stream url to target. False if it is not a PDF or is too large."""
+# The checks below (title_matches, check_pdf, bot_wall) are adapted from
+# fulltext-article-downloader, Copyright 2025 Anubhav Jain, BSD 3-Clause.
+# Licence text: ../fulltext-article-downloader/LICENSE
+MARKUP = re.compile(r"<[^>]+>|&[a-z]+;|&#\d+;")
+SUPPLEMENT = re.compile(r"supporting information|supplementary (?:information|materials?|data|text|note)|"
+                        r"electronic supplementary|reporting summary", re.I)
+SUPPLEMENT_COVER = re.compile(r"in\s+the\s+format\s+provided\s+by\s+the\s+authors", re.I)
+BOT_WALLS = {
+    "Radware": ("perfdrive.com", "bot manager captcha"),
+    "Cloudflare": ("/cdn-cgi/challenge-platform", "just a moment...", "attention required! | cloudflare"),
+    "PerimeterX": ("perimeterx", "px-captcha"),
+    "Imperva": ("_incapsula_", "incapsula incident"),
+}
+
+
+def title_matches(text, title, threshold=0.6):
+    """True when most title words are in text, also trying with spacing removed."""
+    words = lambda t: set(re.findall(r"[^\W_]{3,}", t.casefold()))
+    wanted = words(MARKUP.sub(" ", title))
+    if not wanted:
+        return True
+    squashed = re.sub(r"[\W_]", "", text.casefold())
+    long_words = [w for w in wanted if len(w) >= 4] or list(wanted)
+    return max(len(wanted & words(text)) / len(wanted),
+               sum(w in squashed for w in long_words) / len(long_words)) >= threshold
+
+
+def check_pdf(path, title):
+    """Return why the file is not the wanted article, or None. title None skips the title test."""
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        return None
+    try:
+        reader = PdfReader(path, strict=False)
+        pages = len(reader.pages)
+        text = " ".join(reader.pages[i].extract_text() or "" for i in range(min(2, pages)))
+    except Exception:
+        return "unreadable PDF"
+    if not text.strip():  # a scan cannot be checked; one or two such pages are a cover or stub
+        return None if pages >= 3 else "no text and fewer than three pages"
+    if SUPPLEMENT.search(text.lstrip()[:250]) or SUPPLEMENT_COVER.search(text[:800]):
+        return "supplement, not the article"
+    if title and not title_matches(text, title):
+        return "title not in first pages"
+    return None
+
+
+def bot_wall(response, body=b""):
+    """Name the bot-protection service that answered instead of the file, or None."""
+    if (response.headers.get("cf-mitigated") or "").lower() == "challenge":
+        return "Cloudflare"
+    seen = (response.url or "").lower() + " " + body[:4096].decode("utf-8", "ignore").lower()
+    return next((name for name, marks in BOT_WALLS.items() if any(m in seen for m in marks)), None)
+
+
+class CitationPdf(HTMLParser):
+    link = None
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "meta" and (a.get("name") or "").lower() == "citation_pdf_url" and not self.link:
+            self.link = a.get("content")
+
+
+def citation_pdf_url(page, base):
+    """The PDF a landing page declares for indexers, as an absolute URL, or None."""
+    parser = CitationPdf()
+    parser.feed(page.decode("utf-8", "replace"))
+    return urljoin(base, parser.link) if parser.link else None
+
+
+class Refused(Exception):
+    """Why a url gave no usable PDF. link: PDF declared by the landing page."""
+
+    def __init__(self, reason, link=None):
+        super().__init__(reason)
+        self.link = link
+
+
+def save_pdf(url, target, title, check=True):
+    """Stream url to target. Raise Refused unless it is a PDF of the wanted article."""
     if not url.lower().startswith(("http://", "https://")):
-        return False
+        raise Refused("not a web address")
     part = target.with_suffix(".part")
     try:
         with get(url, stream=True) as r:
-            size, head = 0, b""
+            size = 0
             with part.open("wb") as f:
                 for chunk in r.iter_content(65536):
-                    if len(head) < 5:
-                        head += chunk[:5]
                     size += len(chunk)
                     if size > MAX_BYTES:
-                        return False
+                        raise Refused("too large")
                     f.write(chunk)
-        if not head.startswith(b"%PDF"):
-            return False
+            with part.open("rb") as f:
+                head = f.read(1024 * 1024)
+            if not head.startswith(b"%PDF"):
+                link = citation_pdf_url(head, r.url)
+                wall = None if link else bot_wall(r, head)
+                raise Refused(f"{wall} bot-protection challenge" if wall else "not a PDF", link)
+        reason = check_pdf(part, title) if check else None
+        if reason:
+            raise Refused(f"rejected, {reason}")
         part.replace(target)
-        return True
+    except requests.HTTPError as e:
+        try:
+            body = e.response.content[:4096]
+        except requests.RequestException:
+            body = b""
+        wall = bot_wall(e.response, body)
+        raise Refused(f"{wall} bot-protection challenge" if wall else f"HTTP {e.response.status_code}")
     finally:
         part.unlink(missing_ok=True)
 
 
-def fetch(text, out):
+def candidates(kind, ident, notes):
+    """(source, url, version) in the order to try: published copies as each source
+    reports them, the rest afterwards, best version first."""
+    later = []
+    for source in SOURCES:
+        try:
+            for url, version in source(kind, ident):
+                if version == "published":
+                    yield source.__name__, url, version
+                else:
+                    later.append((source.__name__, url, version))
+        except Exception as e:
+            notes.append(f"{source.__name__} lookup: {type(e).__name__}")
+    yield from sorted(later, key=lambda c: VERSION_RANK.get(c[2], 2))
+
+
+def fetch(text, out, check=True):
     row = {"input": text, "title": "", "year": "", "status": "not found", "source": "", "url": "", "file": "", "notes": ""}
     try:
         kind, ident = parse_id(text)
@@ -175,21 +309,30 @@ def fetch(text, out):
         row.update(status="already there", file=target.name)
         return row, paper.bibtex
     notes, tried = [], set()
-    for source in SOURCES:
-        try:
-            for url in source(kind, ident):
-                if url in tried:
-                    continue
-                tried.add(url)
-                try:
-                    if save_pdf(url, target):
-                        row.update(status="downloaded", source=source.__name__, url=url, file=target.name)
-                        return row, paper.bibtex
-                    notes.append(f"{source.__name__}: not a PDF")
-                except requests.RequestException as e:
-                    notes.append(f"{source.__name__}: {type(e).__name__}")
-        except Exception as e:
-            notes.append(f"{source.__name__} lookup: {type(e).__name__}")
+    # An arXiv id names its file directly, so only DOI results are matched by title.
+    title = paper.title if kind == "doi" else None
+
+    def attempt(url):
+        if url in tried:
+            return False
+        tried.add(url)
+        save_pdf(url, target, title, check)
+        return True
+
+    for source, url, version in candidates(kind, ident, notes):
+        while url:
+            try:
+                if attempt(url):
+                    row.update(status="downloaded", source=source, url=url, file=target.name,
+                               notes=f"version: {version or 'unknown'}")
+                    return row, paper.bibtex
+                break
+            except Refused as e:
+                notes.append(f"{source}: {e}")
+                url = e.link
+            except requests.RequestException as e:
+                notes.append(f"{source}: {type(e).__name__}")
+                break
     row["notes"] = "; ".join(notes)
     return row, paper.bibtex
 
@@ -236,6 +379,7 @@ def main():
     ap.add_argument("--file", type=Path, help="text file, one id per line, # for comments")
     ap.add_argument("--search", help="search OpenAlex for open-access works")
     ap.add_argument("--limit", type=int, default=5, help="maximum search results (default 5, max 50)")
+    ap.add_argument("--no-check", action="store_true", help="keep any PDF, without the title and supplement checks")
     ap.add_argument("--out", type=Path, required=True, help="download folder, away from any scripts")
     args = ap.parse_args()
     sys.stdout.reconfigure(errors="replace")
@@ -255,9 +399,9 @@ def main():
     bib_path = out / "bibtex.bib"
     old_bib = bib_path.read_text(encoding="utf-8") if bib_path.exists() else ""
     for n, text in enumerate(dict.fromkeys(ids), 1):
-        row, bib = fetch(text, out)
+        row, bib = fetch(text, out, not args.no_check)
         rows.append(row)
-        print(f"[{n}] {row['status']}: {text} {row['source']}", flush=True)
+        print(f"[{n}] {row['status']}: {text} {row['source']} {row['notes'] if row['status'] == 'downloaded' else ''}", flush=True)
         if bib and bib.strip() not in old_bib:
             old_bib += bib.strip() + "\n\n"
         time.sleep(1)
